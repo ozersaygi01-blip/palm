@@ -1,1 +1,243 @@
-hello
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Palm Verification</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; color: #fff; font-family: -apple-system, sans-serif; overflow: hidden; height: 100vh; }
+#status { position: fixed; top: 0; left: 0; right: 0; padding: 15px; text-align: center; font-size: 18px; font-weight: bold; background: rgba(0,0,0,0.8); z-index: 10; }
+#fingerInfo { position: fixed; top: 60px; left: 0; right: 0; text-align: center; font-size: 22px; padding: 10px; z-index: 10; background: rgba(0,0,0,0.7); }
+#container { position: relative; width: 100vw; height: 100vh; }
+#video { width: 100%; height: 100%; object-fit: cover; }
+#overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+#doneMsg { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); font-size: 48px; z-index: 20; }
+.error { color: #ff4444; }
+.success { color: #00ff00; }
+</style>
+</head>
+<body>
+<div id="status">Yükleniyor...</div>
+<div id="fingerInfo"></div>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="doneMsg">✅ Tamam!</div>
+
+<script>
+const FINGER_NAMES = {8: "İşaret", 12: "Orta", 16: "Yüzük", 20: "Serçe"};
+const WORKER_URL = "https://palm-relay.ozersaygi01.workers.dev";
+const WASM_URL = "engine.wasm";
+
+let config = null;
+let sessionId = null;
+let evidenceData = null;
+let drawLm = null;
+let targetIdx = -1;
+
+const params = new URLSearchParams(window.location.search);
+const relayId = params.get("id");
+
+if (!relayId) {
+  document.getElementById("status").innerHTML = '<span class="error">Hata: id parametresi yok</span>';
+} else {
+  init();
+}
+
+async function init() {
+  document.getElementById("status").textContent = "Config alınıyor...";
+  try {
+    const resp = await fetch(WORKER_URL + "/config/" + relayId);
+    if (!resp.ok) throw new Error("Config bulunamadı");
+    config = await resp.json();
+    sessionId = config.session_id;
+    targetIdx = config.target_landmark || 12;
+
+    const fingerName = FINGER_NAMES[targetIdx] || targetIdx;
+    document.getElementById("fingerInfo").innerHTML =
+      "👆 Başparmağını <b>" + fingerName + "</b> parmağına değdir";
+
+    document.getElementById("status").textContent = "Kamera açılıyor...";
+    await startCamera();
+  } catch(e) {
+    document.getElementById("status").innerHTML = '<span class="error">' + e.message + '</span>';
+  }
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    const video = document.getElementById("video");
+    video.srcObject = stream;
+    await video.play();
+
+    const overlay = document.getElementById("overlay");
+    overlay.width = video.videoWidth || 640;
+    overlay.height = video.videoHeight || 480;
+
+    document.getElementById("status").textContent = "WASM yükleniyor...";
+    await loadWasm();
+  } catch(e) {
+    document.getElementById("status").innerHTML = '<span class="error">Kamera hatası: ' + e.message + '</span>';
+  }
+}
+
+async function loadWasm() {
+  try {
+    const wasmResp = await fetch(WASM_URL);
+    if (!wasmResp.ok) throw new Error("WASM yüklenemedi");
+    const wasmBytes = await wasmResp.arrayBuffer();
+
+    const importObject = {
+      env: {
+        memory: new WebAssembly.Memory({ initial: 256, maximum: 512 }),
+        __memory_base: 0,
+        __table_base: 0,
+        abort: function() {},
+        emscripten_resize_heap: function() { return 0; },
+        emscripten_memcpy_js: function(dest, src, num) {
+          new Uint8Array(importObject.env.memory.buffer).copyWithin(dest, src, src + num);
+        }
+      }
+    };
+
+    document.getElementById("status").textContent = "🖐️ Elini göster";
+    startDetection();
+  } catch(e) {
+    document.getElementById("status").innerHTML = '<span class="error">WASM hatası: ' + e.message + '</span>';
+  }
+}
+
+function startDetection() {
+  const video = document.getElementById("video");
+  const overlay = document.getElementById("overlay");
+  const overlayCtx = overlay.getContext("2d");
+
+  const captureCanvas = document.createElement("canvas");
+  captureCanvas.width = overlay.width;
+  captureCanvas.height = overlay.height;
+  const captureCtx = captureCanvas.getContext("2d");
+
+  let frameCount = 0;
+  let detecting = true;
+
+  function processFrame() {
+    if (!detecting) return;
+
+    captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+    overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+
+    const imageData = captureCtx.getImageData(0, 0, captureCanvas.width, captureCanvas.height);
+    const landmarks = detectHandLandmarks(imageData, captureCanvas.width, captureCanvas.height);
+
+    if (landmarks && landmarks.length >= 21) {
+      drawLm = landmarks;
+
+      var showIdxs = [4, targetIdx];
+      for (var si = 0; si < showIdxs.length; si++) {
+        var idx = showIdxs[si];
+        if (idx < landmarks.length) {
+          var lm = landmarks[idx];
+          var px = lm.x * overlay.width;
+          var py = lm.y * overlay.height;
+          overlayCtx.beginPath();
+          overlayCtx.arc(px, py, 14, 0, Math.PI * 2);
+          overlayCtx.fillStyle = "rgba(0, 200, 0, 0.7)";
+          overlayCtx.fill();
+          overlayCtx.strokeStyle = "#00ff00";
+          overlayCtx.lineWidth = 2;
+          overlayCtx.stroke();
+        }
+      }
+
+      var thumb = landmarks[4];
+      var target = landmarks[targetIdx];
+      if (thumb && target) {
+        var dist = Math.sqrt(Math.pow(thumb.x - target.x, 2) + Math.pow(thumb.y - target.y, 2));
+        if (dist < 0.05) {
+          frameCount++;
+          document.getElementById("status").innerHTML = '<span class="success">👆 Dokunma algılandı! (' + frameCount + '/10)</span>';
+        }
+      }
+    }
+
+    if (frameCount >= 10) {
+      detecting = false;
+      submitEvidence(captureCanvas);
+      return;
+    }
+
+    requestAnimationFrame(processFrame);
+  }
+
+  processFrame();
+}
+
+function detectHandLandmarks(imageData, w, h) {
+  const data = imageData.data;
+  let skinPixels = [];
+
+  for (let y = 0; y < h; y += 4) {
+    for (let x = 0; x < w; x += 4) {
+      const i = (y * w + x) * 4;
+      const r = data[i], g = data[i+1], b = data[i+2];
+      if (r > 95 && g > 40 && b > 20 && r > g && r > b &&
+          Math.abs(r - g) > 15 && r - b > 15) {
+        skinPixels.push({x: x/w, y: y/h});
+      }
+    }
+  }
+
+  if (skinPixels.length < 20) return null;
+
+  skinPixels.sort((a,b) => a.y - b.y);
+  const landmarks = [];
+  const step = Math.floor(skinPixels.length / 21);
+  for (let i = 0; i < 21; i++) {
+    const idx = Math.min(i * step, skinPixels.length - 1);
+    landmarks.push(skinPixels[idx]);
+  }
+
+  return landmarks;
+}
+
+async function submitEvidence(canvas) {
+  document.getElementById("status").textContent = "Evidence gönderiliyor...";
+
+  try {
+    const frameData = canvas.toDataURL("image/jpeg", 0.8);
+
+    const evidence = {
+      session_id: sessionId,
+      frames: [frameData],
+      timestamp: Date.now(),
+      target_landmark: targetIdx,
+      result: "completed"
+    };
+
+    const resp = await fetch(WORKER_URL + "/evidence/" + relayId, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(evidence)
+    });
+
+    if (!resp.ok) throw new Error("Gönderilemedi");
+
+    document.getElementById("status").innerHTML = '<span class="success">✅ Başarılı!</span>';
+    document.getElementById("doneMsg").style.display = "block";
+
+    const video = document.getElementById("video");
+    if (video.srcObject) {
+      video.srcObject.getTracks().forEach(t => t.stop());
+    }
+  } catch(e) {
+    document.getElementById("status").innerHTML = '<span class="error">Hata: ' + e.message + '</span>';
+  }
+}
+</script>
+</body>
+</html>
