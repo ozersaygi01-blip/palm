@@ -1,241 +1,418 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html>
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>Palm Verification</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Palm Liveness</title>
 <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { background: #000; color: #fff; font-family: -apple-system, sans-serif; overflow: hidden; height: 100vh; }
-#status { position: fixed; top: 0; left: 0; right: 0; padding: 15px; text-align: center; font-size: 18px; font-weight: bold; background: rgba(0,0,0,0.8); z-index: 10; }
-#fingerInfo { position: fixed; top: 60px; left: 0; right: 0; text-align: center; font-size: 22px; padding: 10px; z-index: 10; background: rgba(0,0,0,0.7); }
-#container { position: relative; width: 100vw; height: 100vh; }
-#video { width: 100%; height: 100%; object-fit: cover; }
-#overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
-#doneMsg { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); font-size: 48px; z-index: 20; }
-.error { color: #ff4444; }
-.success { color: #00ff00; }
+body { font-family: Arial; text-align: center; background: #1a1a1a; color: white; margin: 0; padding: 10px; }
+h2 { color: #1d9bf0; font-size: 20px; margin: 10px 0; }
+#container { position: relative; display: inline-block; width: 100%; max-width: 400px; }
+video { width: 100%; border-radius: 12px; }
+#overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; border-radius: 12px; }
+#status { font-size: 14px; margin: 8px; padding: 8px; border-radius: 8px; color: #aaa; }
+#instruction { font-size: 20px; font-weight: bold; margin: 10px; padding: 12px; border-radius: 10px; background: #333; }
+button { padding: 14px 28px; font-size: 18px; margin: 10px; cursor: pointer; border-radius: 10px; border: none; background: #1d9bf0; color: white; width: 80%; max-width: 300px; }
+button:disabled { background: #555; }
+#log { text-align: left; font-family: monospace; font-size: 11px; color: #aaa; max-height: 150px; overflow-y: auto; background: #111; padding: 8px; border-radius: 8px; margin: 8px auto; max-width: 400px; word-break: break-all; }
+#finger-info { font-size: 28px; margin: 10px; padding: 15px; background: #222; border-radius: 12px; }
 </style>
 </head>
 <body>
-<div id="status">Yükleniyor...</div>
-<div id="fingerInfo"></div>
+<h2>Palm Liveness</h2>
+<div id="finger-info"></div>
+<div id="instruction">Yukleniyor...</div>
+<div id="status" style="color: #aaa;">Baslatiliyor</div>
 <div id="container">
   <video id="video" autoplay playsinline muted></video>
   <canvas id="overlay"></canvas>
 </div>
-<div id="doneMsg">✅ Tamam!</div>
+<br>
+<button id="startBtn" onclick="startChallenge()" style="display:none;">BASLAT</button>
+<div id="log"></div>
 
 <script>
-const FINGER_NAMES = {8: "İşaret", 12: "Orta", 16: "Yüzük", 20: "Serçe"};
-const WORKER_URL = "https://palm-relay.ozersaygi01.workers.dev";
-const WASM_URL = "engine.wasm";
+var WORKER_URL = 'https://palm-relay.ozersaygi01.workers.dev';
+var videoEl = document.getElementById('video');
+var instructionEl = document.getElementById('instruction');
+var statusEl = document.getElementById('status');
+var logEl = document.getElementById('log');
+var fingerInfoEl = document.getElementById('finger-info');
+var engine = null;
+var stream = null;
+var configData = null;
+var relayId = null;
+var challengeRunning = false;
+var overlayCanvas = null;
+var overlayCtx = null;
+var lastLandmarks = null;
 
-let config = null;
-let sessionId = null;
-let evidenceData = null;
-let drawLm = null;
-let targetIdx = -1;
+function log(msg) {
+  console.log(msg);
+  logEl.textContent += msg + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
 
-const params = new URLSearchParams(window.location.search);
-const relayId = params.get("id");
-
+// URL'den relay ID al
+var params = new URLSearchParams(window.location.search);
+relayId = params.get('id');
 if (!relayId) {
-  document.getElementById("status").innerHTML = '<span class="error">Hata: id parametresi yok</span>';
-} else {
-  init();
+  instructionEl.textContent = 'HATA: id parametresi yok!';
+  statusEl.textContent = 'URL\'de ?id=XXX olmali';
+}
+
+async function loadWasmEngine() {
+  log('[ENGINE] WASM yukleniyor...');
+  var wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 32768});
+  var HEAP8, HEAPU8, HEAP32, HEAPU32, HEAPF32, HEAP64;
+  var wasmExports = null;
+  var MONTH_DAYS_REGULAR = [0,31,59,90,120,151,181,212,243,273,304,334];
+  var MONTH_DAYS_LEAP    = [0,31,60,91,121,152,182,213,244,274,305,335];
+
+  function updateMemoryViews() {
+    var buf = wasmExports ? wasmExports.g.buffer : wasmMemory.buffer;
+    HEAP8 = new Int8Array(buf);
+    HEAPU8 = new Uint8Array(buf);
+    HEAP32 = new Int32Array(buf);
+    HEAPU32 = new Uint32Array(buf);
+    HEAPF32 = new Float32Array(buf);
+    HEAP64 = new BigInt64Array(buf);
+  }
+  updateMemoryViews();
+
+  var textDecoder = new TextDecoder();
+
+  function UTF8ToString(ptr, maxLen) {
+    if (!ptr) return '';
+    var end = ptr;
+    if (maxLen) { end = ptr + maxLen; } else { while (HEAPU8[end]) end++; }
+    return textDecoder.decode(HEAPU8.subarray(ptr, end));
+  }
+
+  function stringToUTF8(str, ptr, maxBytes) {
+    if (maxBytes <= 0) return;
+    var end = ptr + maxBytes - 1;
+    for (var i = 0; i < str.length; ++i) {
+      var c = str.codePointAt(i);
+      if (c <= 0x7F) { if (ptr >= end) break; HEAPU8[ptr++] = c; }
+      else if (c <= 0x7FF) { if (ptr + 1 >= end) break; HEAPU8[ptr++] = 0xC0 | (c >> 6); HEAPU8[ptr++] = 0x80 | (c & 0x3F); }
+      else if (c <= 0xFFFF) { if (ptr + 2 >= end) break; HEAPU8[ptr++] = 0xE0 | (c >> 12); HEAPU8[ptr++] = 0x80 | ((c >> 6) & 0x3F); HEAPU8[ptr++] = 0x80 | (c & 0x3F); }
+      else { if (ptr + 3 >= end) break; HEAPU8[ptr++] = 0xF0 | (c >> 18); HEAPU8[ptr++] = 0x80 | ((c >> 12) & 0x3F); HEAPU8[ptr++] = 0x80 | ((c >> 6) & 0x3F); HEAPU8[ptr++] = 0x80 | (c & 0x3F); i++; }
+    }
+    HEAPU8[ptr] = 0;
+  }
+
+  function stringToNewUTF8(str) {
+    var len = 0;
+    for (var i = 0; i < str.length; ++i) {
+      var c = str.charCodeAt(i);
+      if (c <= 0x7F) len++; else if (c <= 0x7FF) len += 2; else if (c >= 0xD800 && c <= 0xDFFF) { len += 4; i++; } else len += 3;
+    }
+    len += 1;
+    var ptr = wasmExports.k(len);
+    if (ptr) stringToUTF8(str, ptr, len);
+    return ptr;
+  }
+
+  var importObject = {
+    a: {
+      f: function() { throw new Error('Aborted'); },
+      b: function(timeVal, tmPtr) {
+        if (timeVal < -9007199254740992 || timeVal > 9007199254740992) timeVal = NaN;
+        var date = new Date(Number(timeVal) * 1000);
+        if (isNaN(date.getTime())) return 1;
+        HEAP32[tmPtr >> 2] = date.getSeconds();
+        HEAP32[(tmPtr + 4) >> 2] = date.getMinutes();
+        HEAP32[(tmPtr + 8) >> 2] = date.getHours();
+        HEAP32[(tmPtr + 12) >> 2] = date.getDate();
+        HEAP32[(tmPtr + 16) >> 2] = date.getMonth();
+        HEAP32[(tmPtr + 20) >> 2] = date.getFullYear() - 1900;
+        HEAP32[(tmPtr + 24) >> 2] = date.getDay();
+        var year = date.getFullYear();
+        var isLeap = (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0));
+        var monthDays = isLeap ? MONTH_DAYS_LEAP : MONTH_DAYS_REGULAR;
+        HEAP32[(tmPtr + 28) >> 2] = monthDays[date.getMonth()] + date.getDate() - 1;
+        HEAP32[(tmPtr + 36) >> 2] = -(date.getTimezoneOffset() * 60);
+        var jan = new Date(year, 0, 1).getTimezoneOffset();
+        var jul = new Date(year, 6, 1).getTimezoneOffset();
+        HEAP32[(tmPtr + 32) >> 2] = (jan !== jul && date.getTimezoneOffset() === Math.min(jan, jul)) | 0;
+        return 0;
+      },
+      c: function(tzPtr, dstPtr, stdNamePtr, dstNamePtr) {
+        var year = new Date().getFullYear();
+        var jan = new Date(year, 0, 1).getTimezoneOffset();
+        var jul = new Date(year, 6, 1).getTimezoneOffset();
+        HEAPU32[tzPtr >> 2] = Math.max(jan, jul) * 60;
+        HEAP32[dstPtr >> 2] = Number(jan !== jul);
+        function tzName(offset) { var abs = Math.abs(offset); return 'UTC' + (offset >= 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + String(abs % 60).padStart(2, '0'); }
+        var stdName = tzName(jan); var dstName = tzName(jul);
+        if (jul < jan) { stringToUTF8(stdName, stdNamePtr, 17); stringToUTF8(dstName, dstNamePtr, 17); }
+        else { stringToUTF8(stdName, dstNamePtr, 17); stringToUTF8(dstName, stdNamePtr, 17); }
+      },
+      e: function(clockId, unused, resultPtr) {
+        if (clockId >= 0 && clockId <= 3) { var ns = BigInt(Math.round((clockId === 0 ? Date.now() : performance.now()) * 1e6)); HEAP64[resultPtr >> 3] = ns; return 0; }
+        return 28;
+      },
+      d: function() { return Date.now(); },
+      a: function(requestedSize) {
+        requestedSize >>>= 0;
+        if (requestedSize > 2147483648) return false;
+        var currentSize = HEAPU8.length;
+        for (var factor = 1; factor <= 4; factor *= 2) {
+          var target = currentSize * (1 + 0.2 / factor);
+          target = Math.min(target, requestedSize + 100663296);
+          var pages = (Math.min(2147483648, Math.ceil(Math.max(requestedSize, target) / 65536) * 65536) - wasmExports.g.buffer.byteLength + 65535) / 65536 | 0;
+          try { wasmExports.g.grow(pages); updateMemoryViews(); return true; } catch (e) {}
+        }
+        return false;
+      },
+    }
+  };
+
+  var wasmBytes = await fetch('engine.wasm').then(r => r.arrayBuffer());
+  log('[ENGINE] WASM loaded (' + (wasmBytes.byteLength / 1024 / 1024).toFixed(1) + ' MB)');
+  var result = await WebAssembly.instantiate(wasmBytes, importObject);
+  wasmExports = result.instance.exports;
+  updateMemoryViews();
+  var initResult = wasmExports.i();
+  log('[ENGINE] _vl_init = ' + initResult);
+  if (initResult !== 1) throw new Error('WASM init failed: ' + initResult);
+
+  function engineCall(method, input) {
+    var methodPtr = stringToNewUTF8(method);
+    var inputPtr = stringToNewUTF8(JSON.stringify(input));
+    try {
+      var resultPtr = wasmExports.n(methodPtr, inputPtr);
+      if (!resultPtr) { var errPtr = wasmExports.l(); throw new Error(UTF8ToString(errPtr) || 'Engine call failed'); }
+      var resultStr = UTF8ToString(resultPtr);
+      wasmExports.m(resultPtr);
+      return JSON.parse(resultStr);
+    } finally { wasmExports.j(methodPtr); wasmExports.j(inputPtr); }
+  }
+
+  var frameCanvas = null; var frameCtx = null;
+  function engineFrame(videoElement, w, h, now, startAt) {
+    if (!frameCanvas || frameCanvas.width !== w || frameCanvas.height !== h) {
+      frameCanvas = (typeof OffscreenCanvas === 'function') ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), {width: w, height: h});
+      frameCtx = frameCanvas.getContext('2d', {willReadFrequently: true});
+    }
+    frameCtx.drawImage(videoElement, 0, 0, w, h);
+    var imageData = frameCtx.getImageData(0, 0, w, h).data;
+    var bufferPtr = wasmExports.o(w, h);
+    if (!bufferPtr) throw new Error('Unsupported camera size');
+    HEAPU8.set(imageData, bufferPtr);
+    var resultPtr = wasmExports.p(w, h, now, startAt);
+    if (!resultPtr) { var errPtr = wasmExports.l(); throw new Error(UTF8ToString(errPtr) || 'Frame failed'); }
+    var resultStr = UTF8ToString(resultPtr);
+    wasmExports.m(resultPtr);
+    return JSON.parse(resultStr);
+  }
+
+  log('[ENGINE] Hazir!');
+  return { call: engineCall, frame: engineFrame };
 }
 
 async function init() {
-  document.getElementById("status").textContent = "Config alınıyor...";
+  if (!relayId) return;
+
   try {
-    const resp = await fetch(WORKER_URL + "/config/" + relayId);
-    if (!resp.ok) throw new Error("Config bulunamadı");
-    config = await resp.json();
-    sessionId = config.session_id;
-    targetIdx = config.target_landmark || 12;
+    // 1) Worker'dan config cek
+    instructionEl.textContent = 'Config aliniyor...';
+    log('[CONFIG] Worker\'dan config cekiliyor: ' + relayId);
+    var resp = await fetch(WORKER_URL + '/config/' + relayId);
+    if (!resp.ok) { instructionEl.textContent = 'Config alinamadi!'; log('[ERROR] Config 404'); return; }
+    configData = await resp.json();
+    log('[CONFIG] Session alindi: ' + configData.session_id);
 
-    const fingerName = FINGER_NAMES[targetIdx] || targetIdx;
-    document.getElementById("fingerInfo").innerHTML =
-      "👆 Başparmağını <b>" + fingerName + "</b> parmağına değdir";
+    var fingerNames = {8: 'Isaret', 12: 'Orta', 16: 'Yuzuk', 20: 'Serce'};
+    var target = configData.target_landmark;
+    fingerInfoEl.innerHTML = '👆 Basparmak → <b>' + (fingerNames[target] || target) + '</b>';
 
-    document.getElementById("status").textContent = "Kamera açılıyor...";
-    await startCamera();
-  } catch(e) {
-    document.getElementById("status").innerHTML = '<span class="error">' + e.message + '</span>';
-  }
-}
+    // 2) WASM engine yukle
+    instructionEl.textContent = 'WASM engine yukleniyor...';
+    engine = await loadWasmEngine();
 
-async function startCamera() {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }
+    // 3) Kamera ac
+    instructionEl.textContent = 'Kamera aciliyor...';
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: {ideal: 640}, height: {ideal: 480}, facingMode: 'user' },
+      audio: false
     });
-    const video = document.getElementById("video");
-    video.srcObject = stream;
-    await video.play();
+    videoEl.srcObject = stream;
+    await new Promise(function(r) { videoEl.onloadedmetadata = r; });
+    log('[CAMERA] Kamera acildi: ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
 
-    const overlay = document.getElementById("overlay");
-    overlay.width = video.videoWidth || 640;
-    overlay.height = video.videoHeight || 480;
+    instructionEl.textContent = 'Hazir! BASLAT butonuna bas.';
+    statusEl.textContent = 'WASM + Kamera hazir';
+    statusEl.style.color = '#00ba7c';
+    document.getElementById('startBtn').style.display = 'inline-block';
 
-    document.getElementById("status").textContent = "WASM yükleniyor...";
-    await loadWasm();
-  } catch(e) {
-    document.getElementById("status").innerHTML = '<span class="error">Kamera hatası: ' + e.message + '</span>';
+  } catch (e) {
+    log('[INIT ERROR] ' + e.message);
+    instructionEl.textContent = 'Hata: ' + e.message;
   }
 }
+init();
 
-async function loadWasm() {
-  try {
-    const wasmResp = await fetch(WASM_URL);
-    if (!wasmResp.ok) throw new Error("WASM yüklenemedi");
-    const wasmBytes = await wasmResp.arrayBuffer();
-
-    const importObject = {
-      env: {
-        memory: new WebAssembly.Memory({ initial: 256, maximum: 512 }),
-        __memory_base: 0,
-        __table_base: 0,
-        abort: function() {},
-        emscripten_resize_heap: function() { return 0; },
-        emscripten_memcpy_js: function(dest, src, num) {
-          new Uint8Array(importObject.env.memory.buffer).copyWithin(dest, src, src + num);
-        }
-      }
-    };
-
-    document.getElementById("status").textContent = "🖐️ Elini göster";
-    startDetection();
-  } catch(e) {
-    document.getElementById("status").innerHTML = '<span class="error">WASM hatası: ' + e.message + '</span>';
-  }
-}
-
-function startDetection() {
-  const video = document.getElementById("video");
-  const overlay = document.getElementById("overlay");
-  const overlayCtx = overlay.getContext("2d");
-
-  const captureCanvas = document.createElement("canvas");
-  captureCanvas.width = overlay.width;
-  captureCanvas.height = overlay.height;
-  const captureCtx = captureCanvas.getContext("2d");
-
-  let frameCount = 0;
-  let detecting = true;
-
-  function processFrame() {
-    if (!detecting) return;
-
-    captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-    overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
-
-    const imageData = captureCtx.getImageData(0, 0, captureCanvas.width, captureCanvas.height);
-    const landmarks = detectHandLandmarks(imageData, captureCanvas.width, captureCanvas.height);
-
-    if (landmarks && landmarks.length >= 21) {
-      drawLm = landmarks;
-
-      var showIdxs = [4, targetIdx];
-      for (var si = 0; si < showIdxs.length; si++) {
-        var idx = showIdxs[si];
-        if (idx < landmarks.length) {
-          var lm = landmarks[idx];
-          var px = lm.x * overlay.width;
-          var py = lm.y * overlay.height;
-          overlayCtx.beginPath();
-          overlayCtx.arc(px, py, 14, 0, Math.PI * 2);
-          overlayCtx.fillStyle = "rgba(0, 200, 0, 0.7)";
-          overlayCtx.fill();
-          overlayCtx.strokeStyle = "#00ff00";
-          overlayCtx.lineWidth = 2;
-          overlayCtx.stroke();
-        }
-      }
-
-      var thumb = landmarks[4];
-      var target = landmarks[targetIdx];
-      if (thumb && target) {
-        var dist = Math.sqrt(Math.pow(thumb.x - target.x, 2) + Math.pow(thumb.y - target.y, 2));
-        if (dist < 0.05) {
-          frameCount++;
-          document.getElementById("status").innerHTML = '<span class="success">👆 Dokunma algılandı! (' + frameCount + '/10)</span>';
-        }
-      }
-    }
-
-    if (frameCount >= 10) {
-      detecting = false;
-      submitEvidence(captureCanvas);
-      return;
-    }
-
-    requestAnimationFrame(processFrame);
-  }
-
-  processFrame();
-}
-
-function detectHandLandmarks(imageData, w, h) {
-  const data = imageData.data;
-  let skinPixels = [];
-
-  for (let y = 0; y < h; y += 4) {
-    for (let x = 0; x < w; x += 4) {
-      const i = (y * w + x) * 4;
-      const r = data[i], g = data[i+1], b = data[i+2];
-      if (r > 95 && g > 40 && b > 20 && r > g && r > b &&
-          Math.abs(r - g) > 15 && r - b > 15) {
-        skinPixels.push({x: x/w, y: y/h});
-      }
-    }
-  }
-
-  if (skinPixels.length < 20) return null;
-
-  skinPixels.sort((a,b) => a.y - b.y);
-  const landmarks = [];
-  const step = Math.floor(skinPixels.length / 21);
-  for (let i = 0; i < 21; i++) {
-    const idx = Math.min(i * step, skinPixels.length - 1);
-    landmarks.push(skinPixels[idx]);
-  }
-
-  return landmarks;
-}
-
-async function submitEvidence(canvas) {
-  document.getElementById("status").textContent = "Evidence gönderiliyor...";
+async function startChallenge() {
+  if (!engine || !configData) return;
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('startBtn').style.display = 'none';
 
   try {
-    const frameData = canvas.toDataURL("image/jpeg", 0.8);
+    engine.call('cancel', {});
+    log('[ENGINE] cancel OK');
 
-    const evidence = {
-      session_id: sessionId,
-      frames: [frameData],
-      timestamp: Date.now(),
-      target_landmark: targetIdx,
-      result: "completed"
+    var sessionJson = configData.session_json;
+    var createdAt = sessionJson.createdAt;
+    var createdMs = (typeof createdAt === 'number' && createdAt < 1e12) ? createdAt * 1000 : new Date(createdAt).getTime();
+    var receivedAgoMs = Math.max(0, Date.now() - createdMs);
+    log('[ENGINE] receivedAgoMs: ' + receivedAgoMs);
+
+    var beginInput = {
+      operation: sessionJson,
+      receivedAgoMs: Math.max(0, receivedAgoMs),
+      keyDocument: configData.public_key,
+      mode: 'touch',
+      evidenceProfile: 'web-evidence-v2',
+      touchPolicyVersion: 'web-geometry-2026-10-20-v5',
+      language: 'en',
+      customStrings: {}
     };
+    var beginResult = engine.call('begin', beginInput);
+    log('[ENGINE] begin: ' + JSON.stringify(beginResult).substring(0, 200));
 
-    const resp = await fetch(WORKER_URL + "/evidence/" + relayId, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(evidence)
+    challengeRunning = true;
+    var w = videoEl.videoWidth || 640;
+    var h = videoEl.videoHeight || 480;
+    var startAt = performance.now();
+    var frameCount = 0;
+    var lastGuidance = '';
+    var lastOutcome = '';
+
+    instructionEl.textContent = 'Elini kameraya goster...';
+    statusEl.textContent = 'Challenge basliyor...';
+
+    async function frameLoop() {
+      if (!challengeRunning) return;
+      try {
+        var now = performance.now();
+        var result = engine.frame(videoEl, w, h, now, startAt);
+        frameCount++;
+
+        // Overlay ciz
+        if (!overlayCanvas) {
+          overlayCanvas = document.getElementById('overlay');
+          overlayCanvas.width = w;
+          overlayCanvas.height = h;
+          overlayCtx = overlayCanvas.getContext('2d');
+        }
+        overlayCtx.clearRect(0, 0, w, h);
+
+        var lm = null;
+        if (result.hands && result.hands.length > 0) lm = result.hands[0].landmarks;
+        if (lm && lm.length >= 21) lastLandmarks = lm;
+
+        var targetIdx = result.activeStep ? result.activeStep.targetLandmark : -1;
+        var drawLm = lastLandmarks;
+        if (drawLm && drawLm.length >= 21 && targetIdx >= 0) {
+          var showIdxs = [4, targetIdx];
+          for (var si = 0; si < showIdxs.length; si++) {
+            var idx = showIdxs[si];
+            var pt = drawLm[idx];
+            var px = pt.x * w;
+            var py = pt.y * h;
+            overlayCtx.beginPath();
+            overlayCtx.arc(px, py, 14, 0, Math.PI * 2);
+            overlayCtx.fillStyle = 'rgba(0, 200, 0, 0.7)';
+            overlayCtx.fill();
+            overlayCtx.strokeStyle = 'rgba(0, 255, 0, 0.9)';
+            overlayCtx.lineWidth = 3;
+            overlayCtx.stroke();
+          }
+        }
+
+        if (result.guidance && result.guidance !== lastGuidance) {
+          lastGuidance = result.guidance;
+          instructionEl.textContent = result.guidance;
+        }
+
+        if (frameCount % 15 === 0) {
+          var info = 'F:' + frameCount;
+          if (result.phase) info += ' ' + result.phase;
+          if (result.detected !== undefined) info += result.detected ? ' EL:+' : ' EL:-';
+          if (result.outcome && result.outcome !== 'pending') info += ' ' + result.outcome;
+          statusEl.textContent = info;
+          log(info);
+        }
+
+        if (result.outcome && result.outcome !== 'pending' && result.outcome !== lastOutcome) {
+          lastOutcome = result.outcome;
+          log('[ENGINE] Outcome: ' + JSON.stringify(result));
+        }
+
+        if (result.outcome === 'completed') {
+          log('[ENGINE] TAMAMLANDI!');
+          challengeRunning = false;
+          await sealAndSubmit(w, h, startAt);
+          return;
+        }
+
+        if (result.outcome && result.outcome !== 'completed' && result.outcome !== 'pending') {
+          log('[ENGINE] BASARISIZ: ' + result.outcome);
+          instructionEl.textContent = 'Basarisiz: ' + result.outcome;
+          challengeRunning = false;
+          document.getElementById('startBtn').style.display = 'inline-block';
+          document.getElementById('startBtn').disabled = false;
+          return;
+        }
+      } catch (e) {
+        log('[FRAME] ' + e.message);
+      }
+      requestAnimationFrame(frameLoop);
+    }
+    frameLoop();
+
+  } catch (e) {
+    log('[ERROR] ' + e.message);
+    instructionEl.textContent = 'Hata: ' + e.message;
+    document.getElementById('startBtn').style.display = 'inline-block';
+    document.getElementById('startBtn').disabled = false;
+  }
+}
+
+async function sealAndSubmit(w, h, startAt) {
+  instructionEl.textContent = 'Evidence olusturuluyor...';
+  try {
+    var sealResult = engine.call('seal', { outcome: 'completed', width: w, height: h, startAt: startAt });
+    log('[SEAL] bodyBytes=' + sealResult.bodyBytes + ' bodyLen=' + sealResult.body.length);
+
+    if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
+
+    instructionEl.textContent = 'Evidence gonderiliyor...';
+    var resp = await fetch(WORKER_URL + '/evidence/' + relayId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        evidence_body: sealResult.body,
+        body_bytes: sealResult.bodyBytes
+      })
     });
+    var result = await resp.json();
 
-    if (!resp.ok) throw new Error("Gönderilemedi");
-
-    document.getElementById("status").innerHTML = '<span class="success">✅ Başarılı!</span>';
-    document.getElementById("doneMsg").style.display = "block";
-
-    const video = document.getElementById("video");
-    if (video.srcObject) {
-      video.srcObject.getTracks().forEach(t => t.stop());
+    if (result.ok) {
+      instructionEl.textContent = 'Tamam! Bu sayfayi kapatabilirsin.';
+      fingerInfoEl.innerHTML = '✅ Evidence gonderildi!';
+      statusEl.textContent = 'Basarili';
+      statusEl.style.color = '#00ba7c';
+      log('[DONE] Evidence Worker\'a gonderildi.');
+    } else {
+      instructionEl.textContent = 'Gonderme hatasi!';
+      log('[ERROR] Worker yaniti: ' + JSON.stringify(result));
     }
-  } catch(e) {
-    document.getElementById("status").innerHTML = '<span class="error">Hata: ' + e.message + '</span>';
+  } catch (e) {
+    log('[SEAL ERROR] ' + e.message);
+    instructionEl.textContent = 'Hata: ' + e.message;
   }
 }
 </script>
